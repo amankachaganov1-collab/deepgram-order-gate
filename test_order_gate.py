@@ -171,7 +171,9 @@ def test_dispatcher_fences_on_user_barge_in(catalog, ledger):
         await d.drain()
 
     asyncio.run(run())
-    assert commits == [] and responses == []
+    assert commits == []
+    # Deepgram did not cancel the call, so the agent is waiting: it must hear that nothing was sent.
+    assert [(cid, r["ok"], r["error"]) for cid, _, r in responses] == [("c1", False, "interrupted_before_commit")]
 
 
 def test_dispatcher_ignores_server_side_and_other_tools(catalog, ledger):
@@ -185,7 +187,7 @@ def test_dispatcher_ignores_server_side_and_other_tools(catalog, ledger):
         responses.append((cid, name, json.loads(content)))
 
     async def run():
-        d = VoiceOrderDispatcher(session_id="s1", catalog=catalog, ledger=ledger, commit_pos=commit_pos, send_response=send_resp)
+        d = VoiceOrderDispatcher(session_id="s1", catalog=catalog, ledger=ledger, commit_pos=commit_pos, send_response=send_resp, pre_commit_delay_sec=0.0)
         await d.handle_event(make_call_req("c1", {"location_id": "sf-01", "items": [{"sku": "burger", "qty": 1}]}, client_side=False))
         await d.handle_event(make_call_req("c2", {"location_id": "sf-01", "items": [{"sku": "burger", "qty": 1}]}, name="lookup_hours"))
         await d.drain()
@@ -205,7 +207,7 @@ def test_invalid_json_and_catalog_errors_return_structured_response_without_pos_
         responses.append((cid, json.loads(content)))
 
     async def run():
-        d = VoiceOrderDispatcher(session_id="s1", catalog=catalog, ledger=ledger, commit_pos=commit_pos, send_response=send_resp)
+        d = VoiceOrderDispatcher(session_id="s1", catalog=catalog, ledger=ledger, commit_pos=commit_pos, send_response=send_resp, pre_commit_delay_sec=0.0)
         await d.handle_event(make_call_req("c_json", "{bad json"))
         await d.handle_event(make_call_req("c_sku", {"location_id": "sf-01", "items": [{"sku": "missing", "qty": 1}]}))
         await d.drain()
@@ -230,7 +232,7 @@ def test_replay_with_new_call_id_returns_cached_pos_order_without_duplicate_comm
     args = {"order_intent_id": "car-7", "location_id": "sf-01", "items": [{"sku": "burger", "qty": 2}]}
 
     async def run():
-        d = VoiceOrderDispatcher(session_id="s1", catalog=catalog, ledger=ledger, commit_pos=commit_pos, send_response=send_resp)
+        d = VoiceOrderDispatcher(session_id="s1", catalog=catalog, ledger=ledger, commit_pos=commit_pos, send_response=send_resp, pre_commit_delay_sec=0.0)
         await d.handle_event(make_call_req("call_1", args))
         await d.drain()
         await d.handle_event(make_call_req("call_2", args))
@@ -259,7 +261,7 @@ def test_ambiguous_pos_timeout_marks_unknown_and_blocks_blind_duplicate_commit(c
 
     async def run():
         nonlocal should_fail
-        d = VoiceOrderDispatcher(session_id="s1", catalog=catalog, ledger=ledger, commit_pos=commit_pos, send_response=send_resp)
+        d = VoiceOrderDispatcher(session_id="s1", catalog=catalog, ledger=ledger, commit_pos=commit_pos, send_response=send_resp, pre_commit_delay_sec=0.0)
         await d.handle_event(make_call_req("call_1", args))
         await d.drain()
         should_fail = False
@@ -273,12 +275,81 @@ def test_ambiguous_pos_timeout_marks_unknown_and_blocks_blind_duplicate_commit(c
     assert responses[1][1]["error"] == "commit_outcome_unknown"
 
 
-def test_ambiguous_pos_500_marks_unknown_and_blocks_blind_duplicate_commit(catalog, ledger):
+def test_changed_order_after_commit_is_reported_not_confirmed(catalog, ledger):
+    """The customer adds a shake to an order that is already in the kitchen. "ok" would mean a lost shake."""
+    commits, responses = [], []
+
+    async def commit_pos(order, key):
+        commits.append([line.sku for line in order.lines])
+        return "POS-7"
+
+    async def send_resp(cid, name, content):
+        responses.append(json.loads(content))
+
+    first = {"order_intent_id": "car-1", "location_id": "sf-01", "items": [{"sku": "burger", "qty": 1}]}
+    more = {**first, "items": [{"sku": "burger", "qty": 1}, {"sku": "shake", "qty": 1}]}
+
+    async def run():
+        d = VoiceOrderDispatcher(session_id="s1", catalog=catalog, ledger=ledger, commit_pos=commit_pos, send_response=send_resp, pre_commit_delay_sec=0.0)
+        for cid, args in (("c1", first), ("c2", more), ("c3", first)):
+            await d.handle_event(make_call_req(cid, args))
+            await d.drain()
+
+    asyncio.run(run())
+    assert commits == [["burger"]]
+    assert responses[1]["ok"] is False and responses[1]["error"] == "order_changed_after_commit"
+    assert responses[1]["pos_order_id"] == "POS-7" and "total_cents" not in responses[1]
+    assert responses[2]["ok"] is True and responses[2]["replayed"] is True  # the same order is still a plain replay
+
+
+def test_own_order_id_wins_over_the_id_written_by_the_model(catalog, ledger):
+    commits = []
+
+    async def commit_pos(order, key):
+        commits.append(key)
+        return "POS-1"
+
+    async def send_resp(cid, name, content):
+        pass
+
+    async def run():
+        d = VoiceOrderDispatcher(session_id="s1", catalog=catalog, ledger=ledger, commit_pos=commit_pos, send_response=send_resp, pre_commit_delay_sec=0.0, order_id=lambda: "lane-3")
+        for cid, model_id in (("c1", "car-1"), ("c2", "order-one")):
+            await d.handle_event(make_call_req(cid, {"order_intent_id": model_id, "location_id": "sf-01", "items": [{"sku": "burger", "qty": 1}]}))
+            await d.drain()
+
+    asyncio.run(run())
+    assert commits == ["s1:lane-3"]
+
+
+def test_default_settings_leave_time_for_a_cancel(catalog, ledger):
+    commits = []
+
+    async def commit_pos(order, key):
+        commits.append(key)
+        return "POS-1"
+
+    async def send_resp(cid, name, content):
+        pass
+
+    async def run():
+        d = VoiceOrderDispatcher(session_id="s1", catalog=catalog, ledger=ledger, commit_pos=commit_pos, send_response=send_resp)
+        await d.handle_event(make_call_req("c1", {"order_intent_id": "o1", "location_id": "sf-01", "items": [{"sku": "burger", "qty": 1}]}))
+        await asyncio.sleep(0.1)
+        await d.handle_event(SimpleNamespace(type="FunctionCallCancelled", functions=[SimpleNamespace(id="c1", name="submit_order")]))
+        await d.drain()
+
+    asyncio.run(run())
+    assert commits == []
+
+
+@pytest.mark.parametrize("status_code", [409, 500])
+def test_ambiguous_pos_status_marks_unknown_and_blocks_blind_duplicate_commit(catalog, ledger, status_code):
     commits, responses = [], []
 
     async def commit_pos(order, key):
         commits.append(key)
-        raise FakePOSError(500, "internal server error")
+        raise FakePOSError(status_code, "ambiguous")
 
     async def send_resp(cid, name, content):
         responses.append((cid, json.loads(content)))
@@ -286,7 +357,7 @@ def test_ambiguous_pos_500_marks_unknown_and_blocks_blind_duplicate_commit(catal
     args = {"order_intent_id": "car-500", "location_id": "sf-01", "items": [{"sku": "burger", "qty": 1}]}
 
     async def run():
-        d = VoiceOrderDispatcher(session_id="s1", catalog=catalog, ledger=ledger, commit_pos=commit_pos, send_response=send_resp)
+        d = VoiceOrderDispatcher(session_id="s1", catalog=catalog, ledger=ledger, commit_pos=commit_pos, send_response=send_resp, pre_commit_delay_sec=0.0)
         await d.handle_event(make_call_req("call_1", args))
         await d.drain()
         await d.handle_event(make_call_req("call_2", args))
@@ -317,7 +388,7 @@ def test_deterministic_pos_4xx_marks_failed_and_allows_retry(catalog, ledger):
     args = {"order_intent_id": "car-9", "location_id": "sf-01", "items": [{"sku": "burger", "qty": 1}]}
 
     async def run():
-        d = VoiceOrderDispatcher(session_id="s1", catalog=catalog, ledger=ledger, commit_pos=commit_pos, send_response=send_resp)
+        d = VoiceOrderDispatcher(session_id="s1", catalog=catalog, ledger=ledger, commit_pos=commit_pos, send_response=send_resp, pre_commit_delay_sec=0.0)
         await d.handle_event(make_call_req("call_1", args))
         await d.drain()
         assert ledger.summary()[FAILED] == 1
@@ -340,7 +411,7 @@ def test_empty_pos_order_id_marks_unknown(catalog, ledger):
         responses.append(json.loads(content))
 
     async def run():
-        d = VoiceOrderDispatcher(session_id="s1", catalog=catalog, ledger=ledger, commit_pos=commit_pos, send_response=send_resp)
+        d = VoiceOrderDispatcher(session_id="s1", catalog=catalog, ledger=ledger, commit_pos=commit_pos, send_response=send_resp, pre_commit_delay_sec=0.0)
         await d.handle_event(make_call_req("c1", {"order_intent_id": "o_empty", "location_id": "sf-01", "items": [{"sku": "burger", "qty": 1}]}))
         await d.drain()
 
@@ -364,7 +435,7 @@ def test_cancelled_after_commit_suppresses_stale_response_but_preserves_ledger(c
         async def send_resp(cid, name, content):
             responses.append((cid, json.loads(content)))
 
-        d = VoiceOrderDispatcher(session_id="s1", catalog=catalog, ledger=ledger, commit_pos=commit_pos, send_response=send_resp)
+        d = VoiceOrderDispatcher(session_id="s1", catalog=catalog, ledger=ledger, commit_pos=commit_pos, send_response=send_resp, pre_commit_delay_sec=0.0)
         await d.handle_event(make_call_req("c_late", {"order_intent_id": "o_late", "location_id": "sf-01", "items": [{"sku": "burger", "qty": 1}]}))
         await gate_started.wait()
         await d.handle_event(SimpleNamespace(type="FunctionCallCancelled", functions=[SimpleNamespace(id="c_late", name="submit_order")]))
@@ -390,7 +461,7 @@ def test_parallel_duplicate_tool_calls_commit_once(catalog, ledger):
     args = {"order_intent_id": "car-par", "location_id": "sf-01", "items": [{"sku": "burger", "qty": 1}]}
 
     async def run():
-        d = VoiceOrderDispatcher(session_id="s1", catalog=catalog, ledger=ledger, commit_pos=commit_pos, send_response=send_resp)
+        d = VoiceOrderDispatcher(session_id="s1", catalog=catalog, ledger=ledger, commit_pos=commit_pos, send_response=send_resp, pre_commit_delay_sec=0.0)
         for i in range(6):
             await d.handle_event(make_call_req(f"call_{i}", args))
         await d.drain()

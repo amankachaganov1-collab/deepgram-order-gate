@@ -1,6 +1,6 @@
 """Deterministic order-commit & catalog gate for Deepgram Voice Agent V1 (drive-thru / phone ordering).
 
-Solves three recurring production failures in voice ordering agents:
+Handles three failure modes of voice ordering agents:
 1. Inline `start_listening()` tool execution blocks `FunctionCallCancelled` / `UserStartedSpeaking`
    frames until after a cancelled order has already been sent to the POS.
 2. Hallucinated SKUs, location-unavailable items, invalid modifiers, or bogus quantities reach POS APIs.
@@ -26,7 +26,8 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 COMMITTED, PENDING, UNKNOWN, FAILED = "committed", "pending", "unknown", "failed"
-DETERMINISTIC_POS_ERRORS = frozenset({400, 404, 409, 422})
+# 409 is not here: from a POS it often means "I already have this order".
+DETERMINISTIC_POS_ERRORS = frozenset({400, 404, 422})
 
 
 class CatalogValidationError(ValueError):
@@ -243,7 +244,7 @@ class OrderLedger:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT status, pos_order_id FROM order_commits WHERE intent_key = ?",
+                "SELECT status, pos_order_id, order_hash FROM order_commits WHERE intent_key = ?",
                 (intent_key,),
             ).fetchone()
             if row is None:
@@ -256,6 +257,11 @@ class OrderLedger:
                 conn.execute("COMMIT")
                 return ("commit", None)
             if row["status"] == COMMITTED and row["pos_order_id"]:
+                if row["order_hash"] != order_hash:
+                    # Same order id, different items. Saying "ok" here would lose the added item.
+                    self._log(conn, intent_key, call_id, "changed_after_commit", order_hash[:12])
+                    conn.execute("COMMIT")
+                    return ("changed_after_commit", str(row["pos_order_id"]))
                 self._log(conn, intent_key, call_id, "replayed_committed", str(row["pos_order_id"]))
                 conn.execute("COMMIT")
                 return ("already_committed", str(row["pos_order_id"]))
@@ -320,8 +326,13 @@ class VoiceOrderDispatcher:
         send_response: SendResponseFn,
         tool_name: str = "submit_order",
         cancel_on_barge_in: bool = True,
-        pre_commit_delay_sec: float = 0.0,
+        pre_commit_delay_sec: float = 0.5,
+        order_id: Callable[[], str] | None = None,
     ) -> None:
+        """pre_commit_delay_sec: how long an order waits before the POS call. Only a cancel or barge-in that arrives
+        within this window can stop it. order_id: returns your own id for the order in progress; it wins over the
+        order_intent_id written by the model, which can change after a reconnect.
+        """
         self.session_id = session_id
         self.catalog = catalog
         self.ledger = ledger
@@ -330,6 +341,7 @@ class VoiceOrderDispatcher:
         self.tool_name = tool_name
         self.cancel_on_barge_in = cancel_on_barge_in
         self.pre_commit_delay_sec = pre_commit_delay_sec
+        self.order_id = order_id
         self.turn_epoch = 0
         self.cancelled_ids: set[str] = set()
         self._tasks: set[asyncio.Task[None]] = set()
@@ -379,12 +391,27 @@ class VoiceOrderDispatcher:
             return
         await self.send_response(call_id, self.tool_name, json.dumps(payload, ensure_ascii=False))
 
+    async def _drop_fenced(self, call_id: str, start_epoch: int, where: str) -> None:
+        self.ledger.record_event(
+            f"{self.session_id}:fenced", call_id, "cancelled_before_commit", f"{where} epoch={start_epoch}->{self.turn_epoch}"
+        )
+        # Cancelled by Deepgram: it expects no response for this id. The customer merely spoke: the agent is still
+        # waiting for one, and without it the order would vanish in silence.
+        await self._send_if_not_cancelled(
+            call_id,
+            {
+                "ok": False,
+                "error": "interrupted_before_commit",
+                "message": "The customer spoke before the order was sent. Nothing was submitted. Confirm the order, then call the tool again.",
+            },
+        )
+
     async def _execute_order_call(self, call_id: str, raw_arguments: Any, start_epoch: int) -> None:
-        # Yield once (or brief pre-commit window) so queued FunctionCallCancelled / UserStartedSpeaking frames are read first
+        # Hold the order briefly so that FunctionCallCancelled / UserStartedSpeaking frames are read first
         await asyncio.sleep(self.pre_commit_delay_sec)
 
         if self._is_fenced(call_id, start_epoch):
-            self.ledger.record_event(f"{self.session_id}:fenced", call_id, "cancelled_before_commit", f"epoch={start_epoch}->{self.turn_epoch}")
+            await self._drop_fenced(call_id, start_epoch, "after_hold")
             return
 
         try:
@@ -400,11 +427,8 @@ class VoiceOrderDispatcher:
             await self._send_if_not_cancelled(call_id, {"ok": False, "error": exc.code, "message": exc.message})
             return
 
-        if self._is_fenced(call_id, start_epoch):
-            self.ledger.record_event(f"{self.session_id}:fenced", call_id, "cancelled_before_commit", "after_validate")
-            return
-
-        order_intent_id = str(args.get("order_intent_id") or "").strip() or f"auto-{validated.canonical_hash[:16]}"
+        own_id = self.order_id() if self.order_id is not None else args.get("order_intent_id")
+        order_intent_id = str(own_id or "").strip() or f"auto-{validated.canonical_hash[:16]}"
         intent_key = f"{self.session_id}:{order_intent_id}"
         action, existing_pos_id = self.ledger.claim(
             self.session_id,
@@ -418,6 +442,18 @@ class VoiceOrderDispatcher:
             await self._send_if_not_cancelled(
                 call_id,
                 {"ok": True, "pos_order_id": existing_pos_id, "total_cents": validated.total_cents, "replayed": True},
+            )
+            return
+
+        if action == "changed_after_commit":
+            await self._send_if_not_cancelled(
+                call_id,
+                {
+                    "ok": False,
+                    "error": "order_changed_after_commit",
+                    "pos_order_id": existing_pos_id,
+                    "message": "This order is already in the kitchen with different items. The change was not sent. Submit the added items as a new order or change the ticket in the POS.",
+                },
             )
             return
 

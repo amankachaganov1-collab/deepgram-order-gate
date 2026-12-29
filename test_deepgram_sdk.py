@@ -26,6 +26,21 @@ def test_order_gate_blocks_cancelled_order_and_suppresses_stale_response(results
     assert len(results["gated_cancel"]["responses"]) == 0
 
 
+def test_cancel_after_the_hold_window_is_not_stopped(results):
+    """The limit from the README, checked: the gate cannot call an order back."""
+    assert len(results["late_cancel"]["pos_commits"]) == 1
+
+
+def test_speech_without_a_cancel_gets_an_answer(results):
+    assert results["speech_only"]["pos_commits"] == []
+    assert [json.loads(r["content"])["error"] for r in results["speech_only"]["responses"]] == ["interrupted_before_commit"]
+
+
+def test_item_added_after_commit_is_reported(results):
+    assert results["changed"]["pos_commits"] == []
+    assert [json.loads(r["content"])["error"] for r in results["changed"]["responses"]] == ["order_changed_after_commit"]
+
+
 def test_order_gate_rejects_location_unavailable_sku_with_structured_error(results):
     assert len(results["gated_catalog"]["pos_commits"]) == 0
     assert len(results["gated_catalog"]["responses"]) == 1
